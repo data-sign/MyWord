@@ -50,6 +50,12 @@ final class NotificationManager: ObservableObject {
 
     private let center = UNUserNotificationCenter.current()
 
+    /// 데이터 변경 → 알림 재예약 구독 (QA 수정: 앱 사용 중 명언 추가/삭제 시에도
+    /// 선예약된 알림 문장이 그날의 위젯/앱 문장과 일치하도록 유지한다)
+    private var storeSubscription: AnyCancellable?
+    /// 구독 중인 저장소 (재예약 시 사용)
+    private weak var boundStore: QuoteStore?
+
     // MARK: - 초기화
 
     private init() {
@@ -111,6 +117,9 @@ final class NotificationManager: ObservableObject {
     /// 현재 설정·데이터 기준으로 향후 7일 알림을 재예약한다.
     /// 앱 foreground 복귀, 데이터·설정 변경 시 호출할 것.
     func refreshSchedule(with store: QuoteStore) {
+        // 데이터 변경(명언 추가/수정/삭제) 시 자동 재예약 구독을 최초 1회 연결한다
+        bindIfNeeded(to: store)
+
         guard isEnabled else { return }
 
         center.getNotificationSettings { [weak self] settings in
@@ -124,18 +133,55 @@ final class NotificationManager: ObservableObject {
         }
     }
 
-    /// 대기 중인 일일 알림을 모두 제거하고 향후 7일치를 새로 등록한다.
+    /// 향후 7일치 알림을 새로 등록하고, 새 창에 포함되지 않는 지난 예약만 정리한다.
+    ///
+    /// QA 수정: 기존 구현은 비동기 cancel(getPendingNotificationRequests 콜백에서 제거) 직후
+    /// 동기적으로 새 요청을 add 했다. 새 요청의 identifier(prefix+dateSeed)가 기존 pending과
+    /// 겹치므로, 콜백이 add 이후에 실행되면 방금 등록한 알림까지 삭제되는 레이스가 있었다.
+    /// → 새 요청 목록을 먼저 구성한 뒤, pending 조회 콜백 안에서
+    ///   "새 목록에 없는 stale identifier 제거 → 새 요청 add(동일 identifier는 자동 교체)"
+    ///   순서로 처리해 레이스를 제거한다.
     private func scheduleUpcomingNotifications(with store: QuoteStore) {
-        cancelPendingNotifications()
+        // QuoteStore 접근이 필요한 요청 구성은 메인 스레드에서 끝낸다
+        let requests = makeUpcomingRequests(with: store)
+        let newIdentifiers = Set(requests.map(\.identifier))
 
+        center.getPendingNotificationRequests { [weak self] pending in
+            guard let self else { return }
+
+            // 새 창에 포함되지 않는 이 앱의 지난 예약만 제거 (누적 방지)
+            let staleIdentifiers = pending
+                .map(\.identifier)
+                .filter { $0.hasPrefix(Self.requestIdentifierPrefix) && !newIdentifiers.contains($0) }
+            if !staleIdentifiers.isEmpty {
+                self.center.removePendingNotificationRequests(withIdentifiers: staleIdentifiers)
+            }
+
+            // 동일 identifier의 기존 요청은 add 시 교체되므로 사전 제거가 필요 없다
+            for request in requests {
+                self.center.add(request) { error in
+                    #if DEBUG
+                    if let error {
+                        print("알림 등록 실패(\(request.identifier)): \(error)")
+                    }
+                    #endif
+                }
+            }
+        }
+    }
+
+    /// 향후 7일치 알림 요청 목록 구성 (메인 스레드에서 호출 — QuoteStore 계약)
+    private func makeUpcomingRequests(with store: QuoteStore) -> [UNNotificationRequest] {
         let rotation = store.rotationQuotes()
-        guard !rotation.isEmpty else { return }
+        guard !rotation.isEmpty else { return [] }
 
         let calendar = Calendar.current
         let now = Date()
         let timeComponents = calendar.dateComponents([.hour, .minute], from: fireTime)
         let hour = timeComponents.hour ?? Self.defaultHour
         let minute = timeComponents.minute ?? Self.defaultMinute
+
+        var requests: [UNNotificationRequest] = []
 
         for offset in 0..<Self.scheduleWindowDays {
             guard let day = calendar.date(byAdding: .day, value: offset, to: now) else { continue }
@@ -157,16 +203,27 @@ final class NotificationManager: ObservableObject {
 
             let trigger = UNCalendarNotificationTrigger(dateMatching: fireComponents, repeats: false)
             let identifier = Self.requestIdentifierPrefix + String(TodayQuote.dateSeed(for: day))
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-
-            center.add(request) { error in
-                #if DEBUG
-                if let error {
-                    print("알림 등록 실패(\(identifier)): \(error)")
-                }
-                #endif
-            }
+            requests.append(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
         }
+
+        return requests
+    }
+
+    // MARK: - 데이터 변경 구독
+
+    /// 저장소 변경(명언 추가/수정/삭제/즐겨찾기) 시 알림을 자동 재예약한다.
+    /// 사용자가 명언을 추가한 뒤 앱을 다시 열지 않아도 알림 문장이 그날의
+    /// 위젯/앱 문장과 일치하도록 유지한다. (연속 변경은 디바운스로 묶는다)
+    private func bindIfNeeded(to store: QuoteStore) {
+        guard boundStore !== store else { return }
+        boundStore = store
+        storeSubscription = store.$quotes
+            .dropFirst() // 구독 시점의 현재 값은 건너뛴다 (refreshSchedule이 이미 처리)
+            .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, let store = self.boundStore else { return }
+                self.refreshSchedule(with: store)
+            }
     }
 
     /// 이 앱이 등록한 대기 중 일일 알림 제거
