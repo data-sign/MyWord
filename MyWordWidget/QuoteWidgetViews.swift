@@ -141,10 +141,9 @@ struct MediumQuoteView: View {
 // MARK: - accessoryRectangular: 잠금 화면 두 줄
 
 /// 잠금 화면 직사각형. vibrant 렌더링 모드(단색)에서는 컬러가 무시되므로
-/// primary/secondary 계층 대비만으로 정보를 전달한다.
+/// 고정 컬러 없이 primary/secondary 계층 대비만으로 정보를 전달한다.
+/// (틴트/accented 모드 대응은 본문의 `.widgetAccentable()`이 담당)
 struct RectangularQuoteView: View {
-
-    @Environment(\.widgetRenderingMode) private var renderingMode
 
     let quote: Quote
 
